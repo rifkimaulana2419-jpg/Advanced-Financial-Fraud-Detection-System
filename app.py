@@ -1,12 +1,18 @@
+import logging
+import traceback
 import numpy as np
 import pandas as pd
-from dash import Dash, Input, Output, State, dash_table, dcc, html
+from dash import Dash, Input, Output, State, ctx, dash_table, dcc, html
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 import fraud_algo
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("fraudguard")
+
 FEATURE_COLS = ["amount", "tx_velocity_1h", "distance_km", "hour", "is_night"]
+DEFAULT_BATCHES = "1500, 1200, 250, 1800, 850, 400"
 
 app = Dash(__name__, title="FraudGuard Pro — Dash Executive SOC")
 server = app.server
@@ -24,7 +30,7 @@ PRO_CSS = """
   --rose: #fb7185;
   --violet: #a78bfa;
 }
-* { box-sizing: border-box; font-family: "Inter", "Segoe UI", system-ui, sans-serif; }
+*, *::before, *::after { box-sizing: border-box; font-family: "Inter", "Segoe UI", system-ui, sans-serif; }
 body {
   margin: 0;
   background:
@@ -130,14 +136,14 @@ def parse_batch_ranges(raw: str, total_rows: int) -> list[tuple[int, int]]:
 
 def run_full_simulation(cost_fp, cost_fn, min_tau, cooldown, psi_thresh, min_psi_rows, batch_raw, seed):
     cfg = fraud_algo.FraudConfig(
-        cost_fp=float(cost_fp),
-        cost_fn=float(cost_fn),
-        min_tau=float(min_tau),
-        retrain_cooldown=int(cooldown),
-        drift_psi_threshold=float(psi_thresh),
-        random_state=int(seed),
+        cost_fp=float(cost_fp or 5.0),
+        cost_fn=float(cost_fn or 50.0),
+        min_tau=float(min_tau or 0.20),
+        retrain_cooldown=int(cooldown or 0),
+        drift_psi_threshold=float(psi_thresh or 0.20),
+        random_state=int(seed or 42),
     )
-    df = fraud_algo.generate_fraud_stream(n_rows=12000, seed=int(seed))
+    df = fraud_algo.generate_fraud_stream(n_rows=12000, seed=cfg.random_state)
     train_df = df.iloc[:6000].reset_index(drop=True)
     stream_df = df.iloc[6000:].reset_index(drop=True)
 
@@ -145,7 +151,7 @@ def run_full_simulation(cost_fp, cost_fn, min_tau, cooldown, psi_thresh, min_psi
     fit_summary = algo.fit_dynamic(train_df[FEATURE_COLS], train_df["is_fraud"].to_numpy())
 
     ranges = parse_batch_ranges(batch_raw, len(stream_df))
-    logs = []
+    logs_rows = []
     buffer_X = []
     total_approve = total_review = total_block = 0
 
@@ -161,11 +167,10 @@ def run_full_simulation(cost_fp, cost_fn, min_tau, cooldown, psi_thresh, min_psi
 
         block_mask = probs >= tau
         review_mask = (probs >= review_low) & (~block_mask)
-        approve_mask = probs < review_low
 
         block_cnt = int(np.sum(block_mask))
         review_cnt = int(np.sum(review_mask))
-        approve_cnt = int(np.sum(approve_mask))
+        approve_cnt = int(len(probs) - block_cnt - review_cnt)
         total_block += block_cnt
         total_review += review_cnt
         total_approve += approve_cnt
@@ -179,7 +184,7 @@ def run_full_simulation(cost_fp, cost_fn, min_tau, cooldown, psi_thresh, min_psi
 
         buffer_X.append(X_b)
         X_drift = pd.concat(buffer_X, ignore_index=True)
-        flushed = len(X_drift) >= int(min_psi_rows)
+        flushed = len(X_drift) >= int(min_psi_rows or 300)
 
         seen_df = pd.concat([train_df, stream_df.iloc[:end]], ignore_index=True)
         upd = algo.online_update(
@@ -191,7 +196,7 @@ def run_full_simulation(cost_fp, cost_fn, min_tau, cooldown, psi_thresh, min_psi
         if flushed:
             buffer_X.clear()
 
-        logs.append({
+        logs_rows.append({
             "batch": f"{start}-{end} (n={len(batch_df)})",
             "pr_auc": None if np.isnan(pr_auc) else round(float(pr_auc), 4),
             "cost": round(float(cost), 2),
@@ -203,15 +208,26 @@ def run_full_simulation(cost_fp, cost_fn, min_tau, cooldown, psi_thresh, min_psi
             "max_psi": round(float(upd["max_psi"]), 4),
             "retrained": bool(upd["retrained"]),
             "tau_star": round(float(upd["tau_star"]), 4),
-            "buffer_status": f"FLUSH ({len(X_drift)})" if flushed else f"BUFFER ({len(X_drift)}/{int(min_psi_rows)})",
+            "buffer_status": f"FLUSH ({len(X_drift)})" if flushed else f"BUFFER ({len(X_drift)}/{int(min_psi_rows or 300)})",
         })
 
     return {
         "fit_summary": fit_summary,
         "weights": {k: round(float(v), 4) for k, v in algo.weights.items()},
-        "logs": logs,
+        "logs": logs_rows,
         "decisions": {"APPROVE": total_approve, "REVIEW": total_review, "BLOCK": total_block},
     }
+
+
+def make_empty_fig(title: str = "") -> go.Figure:
+    fig = go.Figure()
+    fig.update_layout(
+        title=title,
+        template="plotly_dark",
+        paper_bgcolor="rgba(9,18,36,0.92)",
+        plot_bgcolor="rgba(9,18,36,0.92)",
+    )
+    return fig
 
 
 app.layout = html.Div(
@@ -259,7 +275,7 @@ app.layout = html.Div(
                 ]),
                 html.Div(className="ctrl-group", children=[
                     html.Label("Ukuran Batch Fleksibel", className="ctrl-label"),
-                    dcc.Input(id="batch-sizes", type="text", value="1500, 1200, 250, 1800, 850, 400", className="text-inp"),
+                    dcc.Input(id="batch-sizes", type="text", value=DEFAULT_BATCHES, className="text-inp"),
                 ]),
                 html.Div(className="ctrl-group", children=[
                     html.Label("Random Seed", className="ctrl-label"),
@@ -289,10 +305,20 @@ app.layout = html.Div(
 
                 html.Div(className="grid-2", children=[
                     html.Div(className="card", children=[
-                        dcc.Graph(id="main-chart", config={"displayModeBar": True, "responsive": True}, style={"height": "450px"}),
+                        dcc.Graph(
+                            id="main-chart",
+                            figure=make_empty_fig("Menunggu simulasi..."),
+                            config={"displayModeBar": True, "responsive": True},
+                            style={"height": "450px"},
+                        ),
                     ]),
                     html.Div(className="card", children=[
-                        dcc.Graph(id="weights-chart", config={"displayModeBar": False, "responsive": True}, style={"height": "285px"}),
+                        dcc.Graph(
+                            id="weights-chart",
+                            figure=make_empty_fig("Ensemble Weights"),
+                            config={"displayModeBar": False, "responsive": True},
+                            style={"height": "285px"},
+                        ),
                         html.Div(id="decision-strip", className="decision-strip"),
                     ]),
                 ]),
@@ -345,22 +371,25 @@ def sync_ctrl_labels(fp, fn, tau, cd, psi, buf):
 
 @app.callback(
     Output("sim-store", "data"),
-    Output("step-store", "data", allow_duplicate=True),
+    Output("step-store", "data"),
+    Output("step-timer", "disabled"),
+    Output("play-btn", "children"),
+    Output("play-btn", "className"),
     Input("run-btn", "n_clicks"),
     State("cost-fp", "value"), State("cost-fn", "value"), State("min-tau", "value"),
     State("cooldown", "value"), State("psi-thresh", "value"), State("min-psi-rows", "value"),
     State("batch-sizes", "value"), State("seed", "value"),
-    prevent_initial_call="initial_duplicate",
 )
 def trigger_sim(n_clicks, cost_fp, cost_fn, min_tau, cooldown, psi_thresh, min_psi_rows, batch_raw, seed):
+    log.info("trigger_sim n_clicks=%s batch_raw=%r seed=%r", n_clicks, batch_raw, seed)
     data = run_full_simulation(cost_fp, cost_fn, min_tau, cooldown, psi_thresh, min_psi_rows, batch_raw, seed)
-    return data, len(data["logs"])
+    return data, len(data["logs"]), True, "Play Step-by-Step", "btn-sec"
 
 
 @app.callback(
-    Output("step-timer", "disabled"),
-    Output("play-btn", "children"),
-    Output("play-btn", "className"),
+    Output("step-timer", "disabled", allow_duplicate=True),
+    Output("play-btn", "children", allow_duplicate=True),
+    Output("play-btn", "className", allow_duplicate=True),
     Input("play-btn", "n_clicks"),
     State("step-timer", "disabled"),
     prevent_initial_call=True,
@@ -408,7 +437,6 @@ def advance_step(n_intervals, cur_step, sim_data):
     Input("flt-buf", "n_clicks"),
 )
 def set_filter(a, r, b):
-    from dash import ctx
     trig = ctx.triggered_id or "flt-all"
     if trig == "flt-retrain":
         return "retrained", "btn-sec", "btn-sec active", "btn-sec"
@@ -433,135 +461,377 @@ def set_filter(a, r, b):
     State("cooldown", "value"),
 )
 def render_all(sim_data, step_val, flt_mode, min_tau, cooldown):
-    if not sim_data:
-        sim_data = run_full_simulation(5.0, 50.0, 0.20, 2, 0.20, 300, "1500, 1200, 250, 1800, 850, 400", 42)
+    try:
+        if not sim_data:
+            sim_data = run_full_simulation(5.0, 50.0, 0.20, 2, 0.20, 300, DEFAULT_BATCHES, 42)
 
-    logs_all = sim_data["logs"]
-    k = max(1, min(step_val or len(logs_all), len(logs_all)))
-    df_vis = pd.DataFrame(logs_all[:k])
-    fit_sum = sim_data["fit_summary"]
-    weights = sim_data["weights"]
-    dec = sim_data["decisions"]
+        logs_all = sim_data["logs"]
+        k = max(1, min(step_val or len(logs_all), len(logs_all)))
+        df_vis = pd.DataFrame(logs_all[:k])
+        fit_sum = sim_data["fit_summary"]
+        weights = sim_data["weights"]
+        dec = sim_data["decisions"]
 
-    total_cost = float(df_vis["cost"].sum())
-    total_fp = int(df_vis["fp"].sum())
-    total_fn = int(df_vis["fn"].sum())
-    retrain_cnt = int(df_vis["retrained"].sum())
-    last_tau = float(df_vis["tau_star"].iloc[-1])
+        total_cost = float(df_vis["cost"].sum())
+        total_fp = int(df_vis["fp"].sum())
+        total_fn = int(df_vis["fn"].sum())
+        retrain_cnt = int(df_vis["retrained"].sum())
+        last_tau = float(df_vis["tau_star"].iloc[-1])
 
-    kpis = [
-        html.Div(className="card", children=[
-            html.Div("OOF PR-AUC Weighted", className="kpi-title"),
-            html.Div(f"{fit_sum['oof_pr_auc_weighted']:.4f}", className="kpi-val", style={"color": "#38bdf8"}),
-            html.Div(f"Initial tau*: {fit_sum['tau_star']:.2f}", className="kpi-note"),
-        ]),
-        html.Div(className="card", children=[
-            html.Div("Total Stream Cost", className="kpi-title"),
-            html.Div(f"{total_cost:,.0f}", className="kpi-val", style={"color": "#fb7185"}),
-            html.Div(f"FP: {total_fp:,} · FN: {total_fn:,}", className="kpi-note"),
-        ]),
-        html.Div(className="card", children=[
-            html.Div("Retrain Triggered", className="kpi-title"),
-            html.Div(f"{retrain_cnt} / {k}", className="kpi-val", style={"color": "#10b981"}),
-            html.Div(f"Cooldown: {cooldown} batch", className="kpi-note"),
-        ]),
-        html.Div(className="card", children=[
-            html.Div("Latest tau*", className="kpi-title"),
-            html.Div(f"{last_tau:.2f}", className="kpi-val", style={"color": "#f59e0b"}),
-            html.Div(f"Min tau floor: {float(min_tau):.2f}", className="kpi-note"),
-        ]),
-    ]
+        kpis = [
+            html.Div(className="card", children=[
+                html.Div("OOF PR-AUC Weighted", className="kpi-title"),
+                html.Div(f"{fit_sum['oof_pr_auc_weighted']:.4f}", className="kpi-val", style={"color": "#38bdf8"}),
+                html.Div(f"Initial tau*: {fit_sum['tau_star']:.2f}", className="kpi-note"),
+            ]),
+            html.Div(className="card", children=[
+                html.Div("Total Stream Cost", className="kpi-title"),
+                html.Div(f"{total_cost:,.0f}", className="kpi-val", style={"color": "#fb7185"}),
+                html.Div(f"FP: {total_fp:,} · FN: {total_fn:,}", className="kpi-note"),
+            ]),
+            html.Div(className="card", children=[
+                html.Div("Retrain Triggered", className="kpi-title"),
+                html.Div(f"{retrain_cnt} / {k}", className="kpi-val", style={"color": "#10b981"}),
+                html.Div(f"Cooldown: {cooldown} batch", className="kpi-note"),
+            ]),
+            html.Div(className="card", children=[
+                html.Div("Latest tau*", className="kpi-title"),
+                html.Div(f"{last_tau:.2f}", className="kpi-val", style={"color": "#f59e0b"}),
+                html.Div(f"Min tau floor: {float(min_tau or 0.20):.2f}", className="kpi-note"),
+            ]),
+        ]
 
-    fig = make_subplots(
-        rows=2, cols=1, shared_xaxes=True,
-        row_heights=[0.54, 0.46], vertical_spacing=0.11,
-        subplot_titles=("PR-AUC per Batch (Hover / Crosshair)", "Total Cost (FP + FN)"),
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=df_vis["batch"], y=df_vis["pr_auc"],
-            mode="lines+markers+text",
-            text=["" if pd.isna(v) else f"{v:.3f}" for v in df_vis["pr_auc"]],
-            textposition="top center",
-            line={"color": "#38bdf8", "width": 2.6},
-            marker={"size": 8},
-            name="PR-AUC",
-        ),
-        row=1, col=1,
-    )
-    fig.add_trace(
-        go.Bar(
-            x=df_vis["batch"], y=df_vis["cost"],
-            text=[f"{v:.0f}" for v in df_vis["cost"]],
-            textposition="outside",
-            marker={"color": "rgba(167, 139, 250, 0.82)"},
-            name="Total Cost",
-        ),
-        row=2, col=1,
-    )
-
-    retrain_added = False
-    for idx, row in df_vis.iterrows():
-        if row["retrained"]:
-            fig.add_vline(
-                x=idx, line_dash="dash", line_color="#fb7185",
-                annotation_text="Retrain" if not retrain_added else None,
-                annotation_position="top left",
-            )
-            retrain_added = True
-
-    fig.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor", spikecolor="#64748b", spikethickness=1)
-    fig.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(9,18,36,0.65)",
-        hovermode="x unified",
-        margin={"l": 45, "r": 20, "t": 44, "b": 48},
-        legend={"orientation": "h", "y": 1.14},
-    )
-
-    w_fig = go.Figure(
-        go.Bar(
-            x=list(weights.keys()),
-            y=list(weights.values()),
-            text=[f"{v:.1%}" for v in weights.values()],
-            textposition="outside",
-            marker={"color": ["#38bdf8", "#10b981", "#a78bfa"]},
+        fig = make_subplots(
+            rows=2, cols=1, shared_xaxes=True,
+            row_heights=[0.52, 0.48], vertical_spacing=0.14,
+            subplot_titles=("PR-AUC per Batch (Hover / Crosshair)", "Total Cost (FP + FN)"),
         )
-    )
-    w_fig.update_layout(
-        title="Ensemble Weights",
-        template="plotly_dark",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(9,18,36,0.65)",
-        yaxis={"range": [0, 0.65]},
-        margin={"l": 40, "r": 16, "t": 44, "b": 36},
-    )
 
-    dec_cards = [
-        html.Div(className="dec-box", children=[html.Div("APPROVE", className="dec-lbl"), html.Div(f"{dec['APPROVE']:,}", className="dec-num", style={"color": "#10b981"})]),
-        html.Div(className="dec-box", children=[html.Div("REVIEW", className="dec-lbl"), html.Div(f"{dec['REVIEW']:,}", className="dec-num", style={"color": "#f59e0b"})]),
-        html.Div(className="dec-box", children=[html.Div("BLOCK", className="dec-lbl"), html.Div(f"{dec['BLOCK']:,}", className="dec-num", style={"color": "#fb7185"})]),
-    ]
+        pr_series = pd.to_numeric(df_vis["pr_auc"], errors="coerce")
+        pr_valid = pr_series.dropna()
+        pr_min = float(pr_valid.min()) if len(pr_valid) else 0.0
+        pr_max = float(pr_valid.max()) if len(pr_valid) else 1.0
+        pr_pad = max(0.06, (pr_max - pr_min) * 0.30)
 
-    if flt_mode == "retrained":
-        df_tbl = df_vis[df_vis["retrained"]]
-    elif flt_mode == "buffered":
-        df_tbl = df_vis[df_vis["buffer_status"].str.startswith("BUFFER")]
-    else:
-        df_tbl = df_vis
+        cost_series = pd.to_numeric(df_vis["cost"], errors="coerce").fillna(0.0)
+        cost_max = float(cost_series.max()) if len(cost_series) else 1.0
+        cost_pad = max(200.0, cost_max * 0.18)
 
-    cols = [{"name": c, "id": c} for c in df_tbl.columns]
-    return (
-        f"OOF PR-AUC: {fit_sum['oof_pr_auc_weighted']:.4f}",
-        f"Menampilkan {k} dari {len(logs_all)} batch · Filter: {flt_mode}",
-        kpis,
-        fig,
-        w_fig,
-        dec_cards,
-        df_tbl.to_dict("records"),
-        cols,
-    )
+        custom_cd = np.stack(
+            [
+                df_vis["fp"].to_numpy(),
+                df_vis["fn"].to_numpy(),
+                df_vis["tau_star"].to_numpy(),
+                df_vis["max_psi"].to_numpy(),
+                df_vis["retrained"].to_numpy(),
+            ],
+            axis=-1,
+        )
+
+        fig.add_trace(
+            go.Scatter(
+                x=df_vis["batch"],
+                y=pr_series,
+                mode="lines+markers+text",
+                text=["" if pd.isna(v) else f"{v:.3f}" for v in pr_series],
+                textposition="top center",
+                textfont={"size": 11, "color": "#e2e8f0"},
+                line={"color": "#38bdf8", "width": 2.8},
+                marker={"size": 9, "color": "#38bdf8", "line": {"color": "#0f172a", "width": 1.5}},
+                connectgaps=False,
+                customdata=custom_cd,
+                hovertemplate=(
+                    "<b>%{x}</b><br>"
+                    "PR-AUC: %{y:.4f}<br>"
+                    "FP: %{customdata[0]} · FN: %{customdata[1]}<br>"
+                    "tau*: %{customdata[2]:.4f} · max PSI: %{customdata[3]:.4f}<br>"
+                    "Retrained: %{customdata[4]}<extra></extra>"
+                ),
+                name="PR-AUC",
+            ),
+            row=1, col=1,
+        )
+
+        bar_colors = [
+            "#fb7185" if bool(r) else "rgba(167, 139, 250, 0.82)"
+            for r in df_vis["retrained"]
+        ]
+        fig.add_trace(
+            go.Bar(
+                x=df_vis["batch"],
+                y=cost_series,
+                text=[f"{v:,.0f}" for v in cost_series],
+                textposition="outside",
+                textfont={"size": 11, "color": "#e2e8f0"},
+                marker={"color": bar_colors},
+                customdata=custom_cd,
+                hovertemplate=(
+                    "<b>%{x}</b><br>"
+                    "Total Cost: %{y:,.0f}<br>"
+                    "FP: %{customdata[0]} · FN: %{customdata[1]}<br>"
+                    "Retrained: %{customdata[4]}<extra></extra>"
+                ),
+                name="Total Cost",
+            ),
+            row=2, col=1,
+        )
+
+        retrain_added = False
+        for _, row in df_vis.iterrows():
+            if bool(row.get("retrained", False)):
+                x_val = row["batch"]
+                for yref in ("y domain", "y2 domain"):
+                    fig.add_shape(
+                        type="line",
+                        x0=x_val, x1=x_val,
+                        y0=0, y1=1,
+                        xref="x", yref=yref,
+                        line={"dash": "dash", "color": "#fb7185", "width": 1.4},
+                    )
+                if not retrain_added:
+                    fig.add_annotation(
+                        x=x_val, y=1.02,
+                        xref="x", yref="y domain",
+                        text="Retrain",
+                        showarrow=False,
+                        font={"color": "#fb7185", "size": 11},
+                        xanchor="left",
+                        xshift=6,
+                    )
+                    retrain_added = True
+
+        fig.update_yaxes(
+            range=[max(0.0, pr_min - pr_pad * 0.5), min(1.05, pr_max + pr_pad)],
+            row=1, col=1,
+        )
+        fig.update_yaxes(range=[0, cost_max + cost_pad], row=2, col=1)
+        fig.update_xaxes(
+            showspikes=True, spikemode="across", spikesnap="cursor",
+            spikecolor="#64748b", spikethickness=1,
+        )
+        fig.update_layout(
+            template="plotly_dark",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(9,18,36,0.65)",
+            hovermode="closest",
+            margin={"l": 48, "r": 20, "t": 56, "b": 48},
+            legend={"orientation": "h", "y": 1.18},
+        )
+
+        # Hitung batas y agar label angka tidak menabrak judul/garis Retrain
+        pr_vals = df_vis["pr_auc"].dropna()
+        pr_min = float(pr_vals.min()) if len(pr_vals) else 0.0
+        pr_max = float(pr_vals.max()) if len(pr_vals) else 1.0
+        pr_pad = max(0.05, (pr_max - pr_min) * 0.25)
+
+        cost_max = float(df_vis["cost"].max()) if len(df_vis) else 1.0
+        cost_pad = max(200.0, cost_max * 0.18)
+
+        custom_cd = np.stack(
+            [
+                df_vis["fp"].to_numpy(),
+                df_vis["fn"].to_numpy(),
+                df_vis["tau_star"].to_numpy(),
+                df_vis["max_psi"].to_numpy(),
+                df_vis["retrained"].to_numpy(),
+            ],
+            axis=-1,
+        )
+
+        fig.add_trace(
+            go.Scatter(
+                x=df_vis["batch"],
+                y=df_vis["pr_auc"],
+                mode="lines+markers+text",
+                text=["" if pd.isna(v) else f"{v:.3f}" for v in df_vis["pr_auc"]],
+                textposition="top center",
+                textfont={"size": 11, "color": "#e2e8f0"},
+                line={"color": "#38bdf8", "width": 2.6},
+                marker={"size": 8, "color": "#38bdf8"},
+                customdata=custom_cd,
+                hovertemplate=(
+                    "<b>%{x}</b><br>"
+                    "PR-AUC: %{y:.4f}<br>"
+                    "FP: %{customdata[0]} · FN: %{customdata[1]}<br>"
+                    "tau*: %{customdata[2]:.4f} · max PSI: %{customdata[3]:.4f}<br>"
+                    "Retrained: %{customdata[4]}<extra></extra>"
+                ),
+                name="PR-AUC",
+            ),
+            row=1, col=1,
+        )
+
+        bar_colors = [
+            "#fb7185" if bool(r) else "rgba(167, 139, 250, 0.82)"
+            for r in df_vis["retrained"]
+        ]
+        fig.add_trace(
+            go.Bar(
+                x=df_vis["batch"],
+                y=df_vis["cost"],
+                text=[f"{v:,.0f}" for v in df_vis["cost"]],
+                textposition="outside",
+                textfont={"size": 11, "color": "#e2e8f0"},
+                marker={"color": bar_colors},
+                customdata=custom_cd,
+                hovertemplate=(
+                    "<b>%{x}</b><br>"
+                    "Total Cost: %{y:,.0f}<br>"
+                    "FP: %{customdata[0]} · FN: %{customdata[1]}<br>"
+                    "Retrained: %{customdata[4]}<extra></extra>"
+                ),
+                name="Total Cost",
+            ),
+            row=2, col=1,
+        )
+
+        retrain_added = False
+        for _, row in df_vis.iterrows():
+            if bool(row.get("retrained", False)):
+                x_val = row["batch"]
+                for yref in ("y domain", "y2 domain"):
+                    fig.add_shape(
+                        type="line",
+                        x0=x_val, x1=x_val,
+                        y0=0, y1=1,
+                        xref="x", yref=yref,
+                        line={"dash": "dash", "color": "#fb7185", "width": 1.4},
+                    )
+                if not retrain_added:
+                    fig.add_annotation(
+                        x=x_val, y=1.13,
+                        xref="x", yref="y domain",
+                        text="Retrain",
+                        showarrow=False,
+                        font={"color": "#fb7185", "size": 11},
+                        xanchor="left",
+                        xshift=6,
+                    )
+                    retrain_added = True
+
+        fig.update_yaxes(range=[max(0.0, pr_min - pr_pad * 0.6), min(1.05, pr_max + pr_pad)], row=1, col=1)
+        fig.update_yaxes(range=[0, cost_max + cost_pad], row=2, col=1)
+        fig.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor", spikecolor="#64748b", spikethickness=1)
+        fig.update_layout(
+            template="plotly_dark",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(9,18,36,0.65)",
+            hovermode="x unified",
+            margin={"l": 48, "r": 20, "t": 56, "b": 48},
+            legend={"orientation": "h", "y": 1.18},
+        )
+        
+        fig.add_trace(
+            go.Scatter(
+                x=df_vis["batch"], y=df_vis["pr_auc"],
+                mode="lines+markers+text",
+                text=["" if pd.isna(v) else f"{v:.3f}" for v in df_vis["pr_auc"]],
+                textposition="top center",
+                line={"color": "#38bdf8", "width": 2.6},
+                marker={"size": 8},
+                name="PR-AUC",
+            ),
+            row=1, col=1,
+        )
+        fig.add_trace(
+            go.Bar(
+                x=df_vis["batch"], y=df_vis["cost"],
+                text=[f"{v:.0f}" for v in df_vis["cost"]],
+                textposition="outside",
+                marker={"color": "rgba(167, 139, 250, 0.82)"},
+                name="Total Cost",
+            ),
+            row=2, col=1,
+        )
+
+        retrain_added = False
+        for _, row in df_vis.iterrows():
+            if bool(row.get("retrained", False)):
+                x_val = row["batch"]
+                for yref in ("y domain", "y2 domain"):
+                    fig.add_shape(
+                        type="line",
+                        x0=x_val, x1=x_val,
+                        y0=0, y1=1,
+                        xref="x", yref=yref,
+                        line={"dash": "dash", "color": "#fb7185", "width": 1.4},
+                    )
+                if not retrain_added:
+                    fig.add_annotation(
+                        x=x_val, y=1.0,
+                        xref="x", yref="y domain",
+                        text="Retrain", showarrow=False,
+                        font={"color": "#fb7185", "size": 11},
+                        xanchor="left",
+                    )
+                    retrain_added = True
+
+        fig.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor", spikecolor="#64748b", spikethickness=1)
+        fig.update_layout(
+            template="plotly_dark",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(9,18,36,0.65)",
+            hovermode="x unified",
+            margin={"l": 45, "r": 20, "t": 44, "b": 48},
+            legend={"orientation": "h", "y": 1.14},
+        )
+
+        w_fig = go.Figure(
+            go.Bar(
+                x=list(weights.keys()),
+                y=list(weights.values()),
+                text=[f"{v:.1%}" for v in weights.values()],
+                textposition="outside",
+                marker={"color": ["#38bdf8", "#10b981", "#a78bfa"]},
+            )
+        )
+        w_fig.update_layout(
+            title="Ensemble Weights",
+            template="plotly_dark",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(9,18,36,0.65)",
+            yaxis={"range": [0, 0.65]},
+            margin={"l": 40, "r": 16, "t": 44, "b": 36},
+        )
+
+        dec_cards = [
+            html.Div(className="dec-box", children=[html.Div("APPROVE", className="dec-lbl"), html.Div(f"{dec['APPROVE']:,}", className="dec-num", style={"color": "#10b981"})]),
+            html.Div(className="dec-box", children=[html.Div("REVIEW", className="dec-lbl"), html.Div(f"{dec['REVIEW']:,}", className="dec-num", style={"color": "#f59e0b"})]),
+            html.Div(className="dec-box", children=[html.Div("BLOCK", className="dec-lbl"), html.Div(f"{dec['BLOCK']:,}", className="dec-num", style={"color": "#fb7185"})]),
+        ]
+
+        if flt_mode == "retrained":
+            df_tbl = df_vis[df_vis["retrained"]]
+        elif flt_mode == "buffered":
+            df_tbl = df_vis[df_vis["buffer_status"].str.startswith("BUFFER")]
+        else:
+            df_tbl = df_vis
+
+        cols = [{"name": c, "id": c} for c in df_tbl.columns]
+        log.info("render_all ok k=%d/%d filter=%s", k, len(logs_all), flt_mode)
+        return (
+            f"OOF PR-AUC: {fit_sum['oof_pr_auc_weighted']:.4f}",
+            f"Menampilkan {k} dari {len(logs_all)} batch · Filter: {flt_mode}",
+            kpis,
+            fig,
+            w_fig,
+            dec_cards,
+            df_tbl.to_dict("records"),
+            cols,
+        )
+    except Exception:
+        traceback.print_exc()
+        err_fig = make_empty_fig("Render Error — Cek Terminal")
+        return (
+            "Error",
+            "Terjadi error saat render (cek terminal PowerShell)",
+            [],
+            err_fig,
+            err_fig,
+            [],
+            [],
+            [],
+        )
 
 
 @app.callback(
